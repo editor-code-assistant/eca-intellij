@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.36.0
+
 - Dictate prompts with the mic next to Send: the plugin records the microphone and the chat model's provider transcribes it, on servers supporting it (bump `eca-webview`).
 
 ## 0.35.2
