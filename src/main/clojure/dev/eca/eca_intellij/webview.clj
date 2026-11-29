@@ -6,6 +6,7 @@
    [com.github.ericdallo.clj4intellij.app-manager :as app-manager]
    [com.github.ericdallo.clj4intellij.logger :as logger]
    [dev.eca.eca-intellij.api :as api]
+   [dev.eca.eca-intellij.audio-recorder :as audio-recorder]
    [dev.eca.eca-intellij.db :as db]
    [dev.eca.eca-intellij.editor :as editor]
    [dev.eca.eca-intellij.editor-actions :as editor-actions]
@@ -302,6 +303,93 @@
   [^Project project]
   (some-> (FileEditorManager/getInstance project) .getSelectedTextEditor))
 
+(def ^:private editor-capabilities
+  "Sent as `editor/capabilities` on every `webview/ready`."
+  {:dictation {:recorder "host"}})
+
+(defn ^:private audio-error-message
+  "The sentence the webview shows for E, thrown while recording."
+  [^Throwable e fallback]
+  (or (audio-recorder/user-message e)
+      (str fallback " " (or (ex-message e) (str e)))))
+
+(defn ^:private start-audio-recording!
+  "`editor/startAudioRecording`: records the default microphone, replacing
+   any recording going on, and replies once recording."
+  [^Project project {:keys [requestId]}]
+  (let [{:keys [token previous]} (audio-recorder/begin-start! project)]
+    (async!
+     (fn []
+       (try
+         (audio-recorder/complete-start! project token previous)
+         (logger/info "[ECA] Audio recording started.")
+         (reply! project "editor/startAudioRecording" requestId {})
+         (catch Throwable e
+           (logger/warn "[ECA] Could not start audio recording:" (ex-message e))
+           (reply! project "editor/startAudioRecording" requestId
+                   {:error {:message (audio-error-message e "Could not use the microphone:")}})))))))
+
+(defn ^:private stop-audio-recording!
+  "`editor/stopAudioRecording`: stops the recording and replies with it as
+   a base64 WAV."
+  [^Project project {:keys [requestId]}]
+  (let [state (audio-recorder/detach! project)]
+    (async!
+     (fn []
+       (try
+         (let [^bytes pcm (audio-recorder/finish! state)]
+           (if (and pcm (pos? (alength pcm)))
+             (do
+               ;; Sizes only: never the audio.
+               (logger/info (format "[ECA] Audio recording stopped: %d ms, %d bytes."
+                                    (audio-recorder/duration-ms pcm) (alength pcm)))
+               (reply! project "editor/stopAudioRecording" requestId
+                       {:audio (audio-recorder/wav-base64 pcm)
+                        :mimeType "audio/wav"}))
+             (reply! project "editor/stopAudioRecording" requestId
+                     {:error {:message "Nothing was recorded."}})))
+         (catch Throwable e
+           (logger/warn "[ECA] Could not stop audio recording:" (ex-message e))
+           (reply! project "editor/stopAudioRecording" requestId
+                   {:error {:message (audio-error-message e "Could not stop recording:")}})))))))
+
+(defn ^:private cancel-audio-recording!
+  "`editor/cancelAudioRecording`: stops and drops the recording, no reply."
+  [^Project project _data]
+  (let [state (audio-recorder/detach! project)]
+    (when state
+      (async! (fn []
+                (audio-recorder/finish! state)
+                (logger/info "[ECA] Audio recording cancelled."))))))
+
+(defn ^:private transcribe-audio!
+  "`audio/transcribe`: forwards the recording to the server and replies
+   with the transcript. No timeout here: the webview's (150 s) applies."
+  [^Project project data]
+  (let [request-id (:requestId data)]
+    (if-let [client (api/connected-client project)]
+      (request-then! client [:audio/transcribe (dissoc data :requestId)]
+                     (fn [result]
+                       ;; Never log the transcript.
+                       (if-let [err (:error result)]
+                         (rpc-error-reply! project "audio/transcribe" request-id (:message err))
+                         (reply! project "audio/transcribe" request-id result))))
+      (reply! project "audio/transcribe" request-id
+              {:error {:message "The ECA server isn't running."}}))))
+
+(def ^:private audio-handlers
+  "Dictation messages, by type: `handle` routes them whether or not the
+   server is connected."
+  {"editor/startAudioRecording" start-audio-recording!
+   "editor/stopAudioRecording" stop-audio-recording!
+   "editor/cancelAudioRecording" cancel-audio-recording!
+   "audio/transcribe" transcribe-audio!})
+
+(defn discard-audio-recording!
+  "Drops PROJECT's recording, if any: its webview went away."
+  [^Project project]
+  (audio-recorder/discard! project))
+
 (defn handle
   "Handles one MSG (JSON string) posted by the webview.
 
@@ -313,7 +401,8 @@
    pipeline meant the awaited response could not even be read."
   [msg ^Project project]
   (let [{:keys [type data]} (json/parse-string msg keyword)]
-    (if (= "webview/ready" type)
+    (cond
+      (= "webview/ready" type)
       (do
         ;; Mark the JS bridge as healthy so the watchdog scheduled in
         ;; tool_window.clj's onLoadingStateChange (loading?=false) handler does
@@ -321,6 +410,11 @@
         ;; set BEFORE any handle-* call below so a slow downstream call cannot
         ;; race with the 10s deadline.
         (db/assoc-in project [:webview-ready?] true)
+        ;; What the plugin does for the webview: it records the microphone
+        ;; for dictation, as JCEF's `http://eca` origin can't getUserMedia.
+        ;; Without it the webview never shows the mic.
+        (send-msg! project {:type "editor/capabilities"
+                            :data editor-capabilities})
         (handle-server-status-changed (db/get-in project [:status])
                                       project)
         (handle-config-changed project (db/get-in project [:server-config]))
@@ -348,6 +442,13 @@
                               (fn [entry]
                                 (send-msg! project {:type "logs/appended"
                                                     :data entry}))))
+
+      ;; Recording needs no server, and transcribing answers even without
+      ;; one, so the webview never waits out its timeouts.
+      (contains? audio-handlers type)
+      ((get audio-handlers type) project data)
+
+      :else
       (when-let [client (api/connected-client project)]
         (case type
           "chat/userPrompt" (request-then! client

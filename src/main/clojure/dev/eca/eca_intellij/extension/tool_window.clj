@@ -13,6 +13,7 @@
    [com.intellij.openapi.actionSystem ActionManager AnActionEvent]
    [com.intellij.openapi.keymap Keymap KeymapManager]
    [com.intellij.openapi.project DumbAwareAction Project]
+   [com.intellij.openapi Disposable]
    [com.intellij.openapi.util Disposer]
    [com.intellij.openapi.wm ToolWindow ToolWindowAnchor ToolWindowFactory]
    [com.intellij.ui.content ContentFactory]
@@ -167,7 +168,7 @@
   [^Project project timeout-ms]
   (future
     (try
-      (Thread/sleep timeout-ms)
+      (Thread/sleep (long timeout-ms))
       (when (and (not (.isDisposed project))
                  (not (db/get-in project [:webview-ready?])))
         (logger/warn (format "[ECA] webview/ready not received within %dms; JS bridge may be unhealthy."
@@ -211,6 +212,10 @@
     (db/assoc-in project [:webview-browser] browser)
     (db/assoc-in project [:webview-ready?] false)
     (Disposer/register project browser)
+    ;; A dictation recording dies with its webview (and so its project).
+    (Disposer/register browser (reify Disposable
+                                 (dispose [_]
+                                   (webview/discard-audio-recording! project))))
     ;; The handler runs on the JCEF UI thread; `dispatch!` hands the
     ;; message off so the browser is never blocked waiting on the server.
     (.addHandler js-query (fn [msg] (webview/dispatch! msg project)))
@@ -240,7 +245,10 @@
            ;; (Re)load starting: reset readiness so the watchdog can
            ;; distinguish "fresh load that never bridged" from a previous
            ;; load that bridged successfully.
-           (db/assoc-in project [:webview-ready?] false)
+           (do (db/assoc-in project [:webview-ready?] false)
+               ;; The reloaded webview won't stop a recording the old
+               ;; one started.
+               (webview/discard-audio-recording! project))
            (do
              ;; Re-inject the bridge as a defensive backup in case `onLoadStart`
              ;; was missed for the main frame (e.g. exotic IntelliJ builds where
