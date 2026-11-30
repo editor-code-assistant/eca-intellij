@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.36.1
+
 - Show the image the agent looked at with `view_image` right after its tool call, compact, to expand and zoom, like eca-emacs (bump `eca-webview`).
 
 ## 0.36.0
