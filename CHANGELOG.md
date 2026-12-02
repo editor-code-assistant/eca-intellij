@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.37.0
+
 - Copy answers and code, error cards for failed turns, web sources under answers, named flags, keyboard-reachable buttons and screen-reader notices (bump `eca-webview`).
 
 ## 0.36.1
