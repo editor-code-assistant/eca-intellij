@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Copy answers and code, error cards for failed turns, web sources under answers, named flags, keyboard-reachable buttons and screen-reader notices (bump `eca-webview`).
+
 ## 0.36.1
 
 - Show the image the agent looked at with `view_image` right after its tool call, compact, to expand and zoom, like eca-emacs (bump `eca-webview`).
