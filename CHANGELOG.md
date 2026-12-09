@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.37.1
+
 - Updating the server no longer deletes the binary other projects' servers run, losing file access on macOS: each version gets its own directory, removed once unused.
 
 ## 0.37.0
