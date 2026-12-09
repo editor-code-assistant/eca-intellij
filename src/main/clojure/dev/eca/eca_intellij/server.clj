@@ -16,10 +16,13 @@
    [com.intellij.openapi.project Project]
    [com.intellij.util EnvironmentUtil]
    [java.io File IOException InputStream]
+   [java.lang ProcessHandle]
    [java.math BigInteger]
    [java.net HttpURLConnection URI]
-   [java.nio.file CopyOption Files StandardCopyOption]
+   [java.nio.file CopyOption FileAlreadyExistsException Files]
+   [java.nio.file.attribute FileAttribute]
    [java.security MessageDigest]
+   [java.util.stream Stream]
    [java.util.zip ZipInputStream]))
 
 (set! *warn-on-reflection* true)
@@ -154,85 +157,231 @@
       (logger/warn "Could not fetch checksum for" artifact-uri ":" (.getMessage e))
       nil)))
 
-(defn ^:private atomic-move! [^File source ^File dest]
-  (try
-    (Files/move (.toPath source) (.toPath dest)
-                (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
-    (catch java.io.IOException _
-      ;; Windows can refuse to atomically replace an existing/locked file.
-      (io/delete-file dest true)
-      (Files/move (.toPath source) (.toPath dest)
-                  (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING])))))
+(defn ^:private version-segments
+  "The numeric segments of `version`, e.g. [0 148 1] for \"0.148.1\"."
+  [version]
+  (mapv #(BigInteger. ^String %) (re-seq #"\d+" (str version))))
 
-(defn ^:private download-server! [project indicator ^File download-path ^File server-version-path latest-version]
+(defn ^:private version-older?
+  "True when `version` is older than `other`, comparing numeric segments
+   (missing ones count as 0). False when either has no numeric segment, so
+   unexpected directory names are never deemed old."
+  [version other]
+  (let [a (version-segments version)
+        b (version-segments other)
+        n (max (count a) (count b))
+        pad #(into % (repeat (- n (count %)) BigInteger/ZERO))]
+    (boolean (and (seq a) (seq b)
+                  (neg? (compare (pad a) (pad b)))))))
+
+(defn ^:private running-processes
+  "The executable path and command line of every running process the OS
+   tells about (`ProcessHandle` works on Linux, macOS and Windows). Throws
+   when processes can't be listed: callers must then delete nothing."
+  []
+  (let [^Stream stream (ProcessHandle/allProcesses)]
+    (try
+      (into []
+            (map (fn [^ProcessHandle handle]
+                   (let [info (.info handle)]
+                     {:command (.orElse (.command info) nil)
+                      :command-line (.orElse (.commandLine info) nil)})))
+            (iterator-seq (.iterator stream)))
+      (finally
+        (.close stream)))))
+
+(defn ^:private runs?
+  "True when one of `processes` runs `path`, a binary or a directory (then
+   anything inside it). Matches the absolute and canonical paths; matching
+   more than needed only keeps a binary longer."
+  [processes ^File path]
+  (let [dir? (.isDirectory path)
+        names (->> [(.getAbsolutePath path)
+                    (try (.getCanonicalPath path) (catch IOException _ nil))]
+                   (remove nil?)
+                   (map #(if dir? (str % File/separator) %))
+                   distinct)]
+    (boolean
+     (some (fn [{:keys [^String command ^String command-line]}]
+             (some (fn [^String name]
+                     (or (and command (.startsWith command name))
+                         (and command-line (.contains command-line name))))
+                   names))
+           processes))))
+
+(defn ^:private delete-tree!
+  "Deletes `file`, a directory recursively, ignoring failures (e.g. Windows
+   refusing to delete a running binary)."
+  [^File file]
+  (doseq [^File f (reverse (file-seq file))]
+    (try (.delete f) (catch Exception _ nil))))
+
+(defn ^:private old-version-dirs
+  "Directories of the installed versions older than `current`. Never the
+   newer ones: another project or IDE may be installing them."
+  [current]
+  (->> (.listFiles (config/server-versions-path))
+       (filter (fn [^File dir]
+                 (and (.isDirectory dir)
+                      (version-older? (.getName dir) current))))))
+
+(def ^:private stale-download-ms
+  "Age after which the files of a download count as abandoned."
+  (* 60 60 1000))
+
+(defn ^:private delete-stale-downloads!
+  "Deletes the stage directories of downloads abandoned over an hour ago
+   (e.g. the IDE quit mid-download), and the temp files downloads left
+   before each version had its own directory. Recent ones may belong to a
+   download still running for another project or IDE."
+  []
+  (let [cutoff (- (System/currentTimeMillis) ^long stale-download-ms)
+        legacy (.getCanonicalPath (config/download-server-path))]
+    (doseq [^File file (concat (filter (fn [^File file]
+                                         (.startsWith (.getName file) ".download-"))
+                                       (.listFiles ^File (config/plugin-path)))
+                               [(io/file (str legacy ".zip.tmp"))
+                                (io/file (str legacy ".tmp"))])]
+      (when (and (.exists file) (< (.lastModified file) cutoff))
+        (delete-tree! file)))))
+
+(defn ^:private prune-old-servers!
+  "Deletes the installed server binaries no process runs anymore: the
+   version directories older than the current version and the legacy
+   `download-server-path` binary, once the current version is installed.
+   A binary still running stays: on macOS a process running a deleted
+   binary loses file access (eca-emacs#355). Lists processes only when
+   there is something to delete. Also deletes stale downloads. Never
+   throws."
+  []
+  (try
+    (delete-stale-downloads!)
+    (let [current (config/current-server-version)
+          ^File binary (some-> current config/versioned-server-path)]
+      (when (and binary (.exists binary))
+        (let [old-dirs (old-version-dirs current)
+              legacy (config/download-server-path)]
+          (when (or (seq old-dirs) (.exists legacy))
+            (let [processes (running-processes)]
+              (when (and (.exists legacy) (not (runs? processes legacy)))
+                (logger/info "Deleting legacy ECA server" (str legacy))
+                (delete-tree! legacy))
+              (doseq [^File dir old-dirs]
+                (when-not (runs? processes dir)
+                  (logger/info "Deleting old ECA server" (str dir))
+                  (delete-tree! dir))))))))
+    (catch Exception e
+      (logger/warn "Could not delete old ECA servers:" (.getMessage e)))))
+
+(defn ^:private prune-old-servers-async!
+  "Runs `prune-old-servers!` off the startup path: listing processes takes
+   a moment."
+  []
+  (future (prune-old-servers!)))
+
+(defn ^:private install-binary!
+  "Puts the `staged` binary at `target` without ever replacing an existing
+   one, which a server may run: a hard link, else a move without
+   REPLACE_EXISTING, both failing when `target` exists. The staged file is
+   on the same file system, so `target` never holds a partial binary.
+   Returns false when `target` existed already, e.g. installed by another
+   project starting at the same time, and is kept."
+  [^File staged ^File target]
+  (Files/createDirectories (.toPath (.getParentFile target)) (into-array FileAttribute []))
+  (try
+    (try
+      (Files/createLink (.toPath target) (.toPath staged))
+      (catch FileAlreadyExistsException e
+        (throw e))
+      (catch UnsupportedOperationException _
+        (Files/move (.toPath staged) (.toPath target) (into-array CopyOption [])))
+      (catch IOException _
+        ;; E.g. a file system without hard links.
+        (Files/move (.toPath staged) (.toPath target) (into-array CopyOption []))))
+    true
+    (catch FileAlreadyExistsException _
+      false)))
+
+(defn ^:private fetch-artifact! [uri ^File dest]
+  (with-open [in (io/input-stream uri)
+              out (io/output-stream dest)]
+    (io/copy in out)))
+
+(defn ^:private download-server!
+  "Downloads and installs server `latest-version` at its
+   `config/versioned-server-path`, returning that path. Works in a stage
+   directory of its own, so projects starting at once (IDE reopening them)
+   don't overwrite each other's files."
+  ^File [project indicator latest-version]
   (tasks/set-progress indicator "ECA: Downloading")
+  (when-not (re-matches #"[0-9A-Za-z][0-9A-Za-z._+-]*" (str latest-version))
+    (throw (IOException. (str "Unexpected ECA version: " latest-version))))
   (let [platform (os-name)
         arch (os-arch)
         artifact-name (get-in artifacts [platform arch])
         uri (format download-artifact-uri latest-version artifact-name)
-        dest-path (.getCanonicalPath download-path)
-        zip-temp (io/file (str dest-path ".zip.tmp"))
-        binary-temp (io/file (str dest-path ".tmp"))]
+        ^File target (config/versioned-server-path latest-version)
+        plugin-path (.toPath ^File (config/plugin-path))
+        _ (Files/createDirectories plugin-path (into-array FileAttribute []))
+        stage (.toFile (Files/createTempDirectory plugin-path ".download-" (into-array FileAttribute [])))
+        zip (io/file stage "eca.zip")
+        staged (io/file stage (.getName target))]
     (logger/info "Downloading eca from" uri)
     (try
       ;; Download to disk first so the zip can be checksum-verified before
       ;; anything is extracted or installed.
-      (with-open [in (io/input-stream uri)
-                  out (io/output-stream zip-temp)]
-        (io/copy in out))
+      (fetch-artifact! uri zip)
       (when-let [expected (expected-sha256 uri)]
-        (let [actual (sha256-hex zip-temp)]
+        (let [actual (sha256-hex zip)]
           (if (= expected actual)
             (logger/info "Checksum OK for" artifact-name)
             (throw (ex-info (format "Checksum mismatch for %s (expected %s, got %s), download is corrupted"
                                     artifact-name expected actual)
                             {:uri uri})))))
-      (unzip-file zip-temp binary-temp)
-      (doto binary-temp
+      (unzip-file zip staged)
+      (doto staged
         (.setWritable true)
         (.setReadable true)
         (.setExecutable true))
-      ;; Atomic install: a partially written binary must never land on the
-      ;; final path, which offline starts reuse blindly.
-      (atomic-move! binary-temp download-path)
-      (spit server-version-path latest-version)
-      (db/assoc-in project [:downloaded-server-path] dest-path)
-      (logger/info "Downloaded eca to" dest-path)
+      (if (install-binary! staged target)
+        (logger/info "Installed eca to" (str target))
+        (logger/info "eca" latest-version "was installed already, keeping it"))
+      (spit (config/download-server-version-path) latest-version)
+      (db/assoc-in project [:downloaded-server-path] (.getCanonicalPath target))
+      (prune-old-servers-async!)
+      target
       (finally
-        (io/delete-file zip-temp true)
-        (io/delete-file binary-temp true)))))
+        (delete-tree! stage)))))
 
 (defn ^:private download-or-use-existing!
   "Runs download-server!, degrading gracefully on environmental IO failures
    (offline, proxy issues, or a release published seconds ago whose artifacts
-   are still uploading): falls back to a previously downloaded binary when
-   one exists. Logs warnings, never Logger.error -- JetBrains' marketplace
-   plugin checker fails any plugin that logs an error during startup and none
-   of these conditions are plugin bugs. Returns true when a usable binary
-   sits at download-path afterwards."
-  [project indicator ^File download-path ^File server-version-path latest-version]
+   are still uploading): falls back to the installed binary when one exists.
+   Logs warnings, never Logger.error -- JetBrains' marketplace plugin checker
+   fails any plugin that logs an error during startup and none of these
+   conditions are plugin bugs. Returns the binary to start, or nil."
+  ^File [project indicator latest-version]
   (try
-    (download-server! project indicator download-path server-version-path latest-version)
-    true
+    (download-server! project indicator latest-version)
     (catch IOException e
       (logger/warn (str "Could not download ECA " latest-version ": " (.getMessage e)))
-      (if (.exists download-path)
+      (if-let [installed (config/installed-server-path)]
         (do
-          (logger/info "Using previously downloaded ECA server")
+          (logger/info "Using previously downloaded ECA server" (str installed))
           (notification/show-notification! {:project project
                                             :type :warning
                                             :title "ECA download failed"
                                             :message (str "Could not download ECA " latest-version
                                                           ", using the previously downloaded version instead: "
                                                           (.getMessage e))})
-          true)
+          installed)
         (do
           (notification/show-notification! {:project project
                                             :type :error
                                             :title "ECA download error"
                                             :message (str "Could not download ECA " latest-version ": "
                                                           (.getMessage e))})
-          false)))))
+          nil)))))
 
 (def ^:private initialize-timeout-ms 60000)
 
@@ -242,13 +391,27 @@
     (catch Exception _ nil)))
 
 (defn ^:private invalidate-downloaded-server!
-  "Deletes the downloaded server binary and its version marker so the next
-   start re-downloads a fresh copy. Used when the cached binary proves
-   unusable at runtime (e.g. SIGKILLed by macOS for a broken code
-   signature); retrying the same file would fail identically forever."
-  []
-  (io/delete-file (config/download-server-path) true)
-  (io/delete-file (config/download-server-version-path) true))
+  "Deletes the version marker so the next start re-downloads, and the
+   `server-path` binary that proved unusable at runtime (e.g. SIGKILLed by
+   macOS for a broken code signature): its version directory, as installs
+   never replace an existing one, or the legacy binary. Retrying the same
+   file would fail identically forever. Keeps it while a process runs it:
+   another project's server, so it isn't broken, and deleting it would cost
+   that server its file access on macOS (eca-emacs#355)."
+  [server-path]
+  (io/delete-file (config/download-server-version-path) true)
+  (try
+    (let [^File binary (io/file server-path)
+          dir (.getParentFile binary)
+          versioned? (= (some-> dir .getParentFile .getCanonicalPath)
+                        (.getCanonicalPath (config/server-versions-path)))
+          ^File target (if versioned? dir binary)]
+      (when (.exists target)
+        (if (runs? (running-processes) target)
+          (logger/info "Keeping ECA server" (str target) "another process runs")
+          (delete-tree! target))))
+    (catch Exception e
+      (logger/warn "Could not delete unusable ECA server:" (.getMessage e)))))
 
 (defn ^:private on-initialized [result project]
   ;; Merge on top of the existing session map instead of replacing it
@@ -346,7 +509,7 @@
               ;; SIGKILL on macOS is the fingerprint of a binary failing
               ;; code-signature validation (e.g. corrupted download).
               (logger/info "Server SIGKILLed, invalidating downloaded server so the next start re-downloads it")
-              (invalidate-downloaded-server!))
+              (invalidate-downloaded-server! server-path))
             (notification/show-notification! {:project project
                                               :type :error
                                               :title "ECA process error"
@@ -386,8 +549,10 @@
        "ECA startup"
        (fn [indicator]
          (ClojureClassLoader/bind)
-         (let [download-path (config/download-server-path)
-               server-version-path (config/download-server-version-path)
+         (let [;; The current version's binary, else the legacy single one,
+               ;; which keeps starting while it is the only one installed
+               ;; (offline, or up to date): no re-download just to migrate.
+               installed-path (config/installed-server-path)
                latest-version* (delay (latest-version!))
                custom-server-path (db/get-in project [:settings :server-path])
                started? (try
@@ -395,15 +560,16 @@
                             custom-server-path
                             (spawn-server! project indicator custom-server-path)
 
-                            (and (.exists download-path)
+                            (and installed-path
                                  (or (not @latest-version*) ;; on network connection issues we use any downloaded server
-                                     (= (try (slurp server-version-path) (catch Exception _ :error-checking-local-version))
+                                     (= (or (config/current-server-version) :error-checking-local-version)
                                         @latest-version*)))
-                            (spawn-server! project indicator download-path)
+                            (spawn-server! project indicator installed-path)
 
                             @latest-version*
-                            (and (download-or-use-existing! project indicator download-path server-version-path @latest-version*)
-                                 (spawn-server! project indicator download-path))
+                            (if-let [server-path (download-or-use-existing! project indicator @latest-version*)]
+                              (spawn-server! project indicator server-path)
+                              false)
 
                             :else
                             (do (notification/show-notification! {:project project
@@ -424,6 +590,10 @@
                                                               :title "ECA start error"
                                                               :message (or (ex-message e) (str e))})
                             false))]
+           ;; Other projects' servers may have moved to a newer version since
+           ;; the last install, leaving older versions unused.
+           (when-not custom-server-path
+             (prune-old-servers-async!))
            (if started?
              (do
                (db/assoc-in project [:status] :running)

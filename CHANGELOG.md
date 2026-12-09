@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Updating the server no longer deletes the binary other projects' servers run, losing file access on macOS: each version gets its own directory, removed once unused.
+
 ## 0.37.0
 
 - Copy answers and code, error cards for failed turns, web sources under answers, named flags, keyboard-reachable buttons and screen-reader notices (bump `eca-webview`).

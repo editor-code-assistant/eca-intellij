@@ -181,26 +181,26 @@
           (with-redefs [server/download-server! (fn [& _]
                                                   (throw (java.io.FileNotFoundException.
                                                           "https://github.com/.../eca-native-static-linux-amd64.zip")))
-                        notification/show-notification! (fn [n] (swap! notifications conj n))]
-            (is (true? (#'server/download-or-use-existing!
-                        project nil existing (io/file "unused-version-file") "9.9.9")))
+                        notification/show-notification! (fn [n] (swap! notifications conj n))
+                        config/installed-server-path (constantly existing)]
+            (is (= existing (#'server/download-or-use-existing! project nil "9.9.9"))
+                "start! must spawn the previously installed binary")
             (is (= :warning (:type (first @notifications)))))
           (finally
             (.delete existing)))))))
 
-(deftest download-failure-without-existing-binary-returns-false
+(deftest download-failure-without-existing-binary-returns-nil
   (testing "Same checker regression: with no previously downloaded binary the
-            failure is surfaced as a user notification and a false return --
+            failure is surfaced as a user notification and a nil return --
             never an exception bubbling into Logger.error, which JetBrains'
             InstallPluginTest counts as a plugin failure."
     (fixt/with-test-project [project]
-      (let [notifications (atom [])
-            missing (io/file (str "/nonexistent/eca-" (System/nanoTime)))]
+      (let [notifications (atom [])]
         (with-redefs [server/download-server! (fn [& _]
                                                 (throw (java.io.FileNotFoundException. "404")))
-                      notification/show-notification! (fn [n] (swap! notifications conj n))]
-          (is (false? (#'server/download-or-use-existing!
-                       project nil missing (io/file "unused-version-file") "9.9.9")))
+                      notification/show-notification! (fn [n] (swap! notifications conj n))
+                      config/installed-server-path (constantly nil)]
+          (is (nil? (#'server/download-or-use-existing! project nil "9.9.9")))
           (is (= :error (:type (first @notifications)))))))))
 
 (deftest download-non-io-failure-propagates
@@ -211,8 +211,222 @@
       (with-redefs [server/download-server! (fn [& _]
                                               (throw (ex-info "Checksum mismatch" {})))]
         (is (thrown? clojure.lang.ExceptionInfo
-                     (#'server/download-or-use-existing!
-                      project nil (io/file "unused") (io/file "unused") "9.9.9")))))))
+                     (#'server/download-or-use-existing! project nil "9.9.9")))))))
+
+(defn- temp-dir ^File []
+  (.toFile (java.nio.file.Files/createTempDirectory
+            "eca-plugin-test" (into-array java.nio.file.attribute.FileAttribute []))))
+
+(defn- delete-recursively [^File f]
+  (doseq [^File x (reverse (file-seq f))] (.delete x)))
+
+(defmacro ^:private with-plugin-dir
+  "Runs body with `config/plugin-path` pointing at a fresh temp dir bound
+   to `sym`, on a non-Windows layout."
+  [[sym] & body]
+  `(let [~sym (temp-dir)]
+     (try
+       (with-redefs [config/plugin-path (constantly ~sym)
+                     config/windows? (constantly false)]
+         ~@body)
+       (finally
+         (delete-recursively ~sym)))))
+
+(defn- write-binary! ^File [^File f content]
+  (io/make-parents f)
+  (spit f content)
+  f)
+
+(defn- zip-bytes ^bytes [entry-name content]
+  (let [out (java.io.ByteArrayOutputStream.)]
+    (with-open [zip (java.util.zip.ZipOutputStream. out)]
+      (.putNextEntry zip (java.util.zip.ZipEntry. ^String entry-name))
+      (.write zip (.getBytes ^String content "UTF-8"))
+      (.closeEntry zip))
+    (.toByteArray out)))
+
+(deftest versioned-server-path-puts-each-version-in-its-own-dir
+  (testing "eca-emacs#355: each version lives in versions/<version>/ so
+            installing one never replaces the binary other projects'
+            servers run. Keeps the Windows .exe suffix (b27d515)."
+    (with-redefs [config/plugin-path (constantly (io/file "/plugins/eca-intellij"))
+                  config/windows? (constantly false)]
+      (is (= (io/file "/plugins/eca-intellij" "versions" "0.148.1" "eca")
+             (config/versioned-server-path "0.148.1")))
+      (is (= (io/file "/plugins/eca-intellij" "versions")
+             (config/server-versions-path))))
+    (with-redefs [config/windows? (constantly true)]
+      (is (= "eca.exe" (.getName (config/versioned-server-path "0.148.1"))))
+      (is (= "0.148.1" (.getName (.getParentFile (config/versioned-server-path "0.148.1"))))))))
+
+(deftest installed-server-path-prefers-current-version-then-legacy
+  (with-plugin-dir [dir]
+    (is (nil? (config/installed-server-path)))
+    (let [legacy (write-binary! (config/download-server-path) "legacy")]
+      (testing "the legacy binary keeps starting while it's the only one"
+        (spit (config/download-server-version-path) "1.0.0")
+        (is (= legacy (config/installed-server-path))))
+      (testing "the current version's binary once installed"
+        (let [versioned (write-binary! (config/versioned-server-path "1.0.0") "new")]
+          (is (= versioned (config/installed-server-path))))))))
+
+(deftest version-older-compares-numeric-segments
+  (is (true? (#'server/version-older? "0.9.0" "0.10.0")))
+  (is (true? (#'server/version-older? "0.148" "0.148.1")))
+  (is (false? (#'server/version-older? "0.148.1" "0.148.1")))
+  (is (false? (#'server/version-older? "1.0.0" "0.200.0")))
+  (is (false? (#'server/version-older? "foo" "1.0.0"))))
+
+(deftest download-server-installs-into-versioned-dir
+  (testing "eca-emacs#355: the download lands at versions/<v>/eca through a
+            unique stage dir (removed afterwards) and only then the version
+            marker is written."
+    (with-plugin-dir [dir]
+      (fixt/with-test-project [project]
+        (with-redefs [tasks/set-progress (fn [& _])
+                      server/fetch-artifact! (fn [_ ^File dest]
+                                               (io/copy (zip-bytes "eca" "new-binary") dest))
+                      server/expected-sha256 (constantly nil)
+                      server/prune-old-servers-async! (fn [])]
+          (let [target (#'server/download-server! project nil "1.0.0")]
+            (is (= (config/versioned-server-path "1.0.0") target))
+            (is (= "new-binary" (slurp target)))
+            (is (.canExecute ^File target))
+            (is (= "1.0.0" (config/current-server-version)))
+            (is (= #{"versions" "eca-version"}
+                   (set (map #(.getName ^File %) (.listFiles ^File dir))))
+                "the stage dir must be deleted")))))))
+
+(deftest download-server-keeps-an-existing-version
+  (testing "eca-emacs#355: an installed version may be running (installed by
+            another project starting at once): it must be kept, not
+            overwritten, and the install still counts as successful."
+    (with-plugin-dir [dir]
+      (fixt/with-test-project [project]
+        (let [existing (write-binary! (config/versioned-server-path "1.0.0") "running-binary")]
+          (with-redefs [tasks/set-progress (fn [& _])
+                        server/fetch-artifact! (fn [_ ^File dest]
+                                                 (io/copy (zip-bytes "eca" "new-binary") dest))
+                        server/expected-sha256 (constantly nil)
+                        server/prune-old-servers-async! (fn [])]
+            (is (= existing (#'server/download-server! project nil "1.0.0")))
+            (is (= "running-binary" (slurp existing)))
+            (is (= "1.0.0" (config/current-server-version)))
+            (is (= #{"versions" "eca-version"}
+                   (set (map #(.getName ^File %) (.listFiles ^File dir)))))))))))
+
+(deftest download-server-checksum-mismatch-installs-nothing
+  (with-plugin-dir [dir]
+    (fixt/with-test-project [project]
+      (with-redefs [tasks/set-progress (fn [& _])
+                    server/fetch-artifact! (fn [_ ^File dest]
+                                             (io/copy (zip-bytes "eca" "new-binary") dest))
+                    server/expected-sha256 (constantly (apply str (repeat 64 "0")))
+                    server/prune-old-servers-async! (fn [])]
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (#'server/download-server! project nil "1.0.0")))
+        (is (not (.exists (config/versioned-server-path "1.0.0"))))
+        (is (nil? (config/current-server-version)))
+        (is (= [] (vec (.listFiles ^File dir))) "the stage dir must be deleted")))))
+
+(deftest prune-keeps-in-use-and-newer-versions
+  (testing "eca-emacs#355: older versions no process runs get deleted; ones a
+            process runs (on macOS it would lose file access), newer ones
+            (maybe being installed elsewhere) and the current one stay."
+    (with-plugin-dir [dir]
+      (let [unused (write-binary! (config/versioned-server-path "0.9.0") "a")
+            by-command (write-binary! (config/versioned-server-path "0.9.1") "b")
+            by-command-line (write-binary! (config/versioned-server-path "0.9.2") "c")
+            current (write-binary! (config/versioned-server-path "1.0.0") "d")
+            newer (write-binary! (config/versioned-server-path "2.0.0") "e")
+            legacy (write-binary! (config/download-server-path) "f")]
+        (spit (config/download-server-version-path) "1.0.0")
+        (with-redefs [server/running-processes
+                      (constantly [{:command (.getCanonicalPath by-command)}
+                                   {:command "/usr/bin/java"
+                                    :command-line (str (.getAbsolutePath by-command-line) " server")}])]
+          (#'server/prune-old-servers!))
+        (is (not (.exists (.getParentFile unused))))
+        (is (.exists by-command))
+        (is (.exists by-command-line))
+        (is (.exists current))
+        (is (.exists newer))
+        (is (not (.exists legacy)) "the unused legacy binary goes too")))))
+
+(deftest prune-keeps-legacy-binary-in-use
+  (with-plugin-dir [dir]
+    (let [old (write-binary! (config/versioned-server-path "0.9.0") "a")
+          legacy (write-binary! (config/download-server-path) "f")]
+      (write-binary! (config/versioned-server-path "1.0.0") "d")
+      (spit (config/download-server-version-path) "1.0.0")
+      (with-redefs [server/running-processes
+                    (constantly [{:command (str (.getCanonicalPath legacy) " (deleted)")}])]
+        (#'server/prune-old-servers!))
+      (is (.exists legacy))
+      (is (not (.exists old))))))
+
+(deftest prune-deletes-nothing-without-current-binary-or-process-list
+  (with-plugin-dir [dir]
+    (let [old (write-binary! (config/versioned-server-path "0.9.0") "a")
+          legacy (write-binary! (config/download-server-path) "f")]
+      (testing "the current version isn't installed (e.g. only legacy)"
+        (spit (config/download-server-version-path) "1.0.0")
+        (with-redefs [server/running-processes (constantly [])]
+          (#'server/prune-old-servers!))
+        (is (.exists old))
+        (is (.exists legacy)))
+      (testing "processes can't be listed"
+        (write-binary! (config/versioned-server-path "1.0.0") "d")
+        (with-redefs [server/running-processes (fn [] (throw (SecurityException. "denied")))]
+          (is (nil? (#'server/prune-old-servers!))))
+        (is (.exists old))
+        (is (.exists legacy))))))
+
+(deftest prune-deletes-stale-downloads
+  (testing "downloads abandoned over an hour ago (e.g. the IDE quit
+            mid-download) are deleted, while recent ones may belong to a
+            download still running for another project"
+    (with-plugin-dir [dir]
+      (let [stale (io/file dir ".download-stale")
+            recent (io/file dir ".download-recent")
+            legacy-zip (io/file dir "eca.zip.tmp")
+            two-hours-ago (- (System/currentTimeMillis) (* 2 60 60 1000))]
+        (write-binary! (io/file stale "eca.zip") "zip")
+        (write-binary! (io/file recent "eca.zip") "zip")
+        (write-binary! legacy-zip "zip")
+        (.setLastModified stale two-hours-ago)
+        (.setLastModified legacy-zip two-hours-ago)
+        (with-redefs [server/running-processes (constantly [])]
+          (#'server/prune-old-servers!))
+        (is (not (.exists stale)))
+        (is (not (.exists legacy-zip)))
+        (is (.exists recent))))))
+
+(deftest invalidate-keeps-an-in-use-version
+  (testing "eca-emacs#355: a binary SIGKILLed at startup is deleted so the
+            re-download installs a fresh copy, unless another project's
+            server runs it (so it isn't broken)."
+    (with-plugin-dir [dir]
+      (let [binary (write-binary! (config/versioned-server-path "1.0.0") "d")]
+        (spit (config/download-server-version-path) "1.0.0")
+        (with-redefs [server/running-processes
+                      (constantly [{:command (.getCanonicalPath binary)}])]
+          (#'server/invalidate-downloaded-server! binary))
+        (is (.exists binary))
+        (is (nil? (config/current-server-version)) "next start re-downloads")
+        (spit (config/download-server-version-path) "1.0.0")
+        (with-redefs [server/running-processes (constantly [])]
+          (#'server/invalidate-downloaded-server! binary))
+        (is (not (.exists (.getParentFile binary))))
+        (is (nil? (config/current-server-version)))))))
+
+(deftest invalidate-deletes-unused-legacy-binary
+  (with-plugin-dir [dir]
+    (let [legacy (write-binary! (config/download-server-path) "f")]
+      (with-redefs [server/running-processes (constantly [])]
+        (#'server/invalidate-downloaded-server! legacy))
+      (is (not (.exists legacy)))
+      (is (.exists dir)))))
 
 (deftest shutdown-works-when-server-stuck-starting
   (testing "Regression: shutdown! was gated on api/connected-client, which

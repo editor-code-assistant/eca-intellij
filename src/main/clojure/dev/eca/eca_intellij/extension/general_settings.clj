@@ -22,7 +22,7 @@
 (defn ^:private build-component [settings]
   (let [custom-server-path (:server-path settings)
         server-args (or (:server-args settings) "")
-        server-path (or custom-server-path (.getCanonicalPath (config/download-server-path)))
+        server-path (or custom-server-path (.getCanonicalPath (or (config/installed-server-path) (config/download-server-path))))
         usage-string-format (or (:usage-string-format settings) default-usage-string-format)]
     (s.mig/mig-panel
      :items (->> [[(s.mig/mig-panel :border (IdeBorderFactory/createTitledBorder "Settings")
@@ -83,7 +83,7 @@
 
   (reset [_]
     (let [project (first (db/all-projects))
-          server-path (or (db/get-in project [:settings :server-path]) (.getCanonicalPath (config/download-server-path)))
+          server-path (or (db/get-in project [:settings :server-path]) (.getCanonicalPath (or (config/installed-server-path) (config/download-server-path))))
           server-args (or (db/get-in project [:settings :server-args]) "")
           usage-string-format (or (db/get-in project [:settings :usage-string-format]) default-usage-string-format)]
       (s/config! (s/select @component* [:#server-path]) :text server-path)
