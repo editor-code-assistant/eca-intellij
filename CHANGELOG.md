@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.38.0
+
 - `/resume` opens the resume picker, also mid-turn, and `latest` resumes the last chat; it tells prompts, agent, model and flags, open chats left out (bump `eca-webview`).
 
 ## 0.37.1
